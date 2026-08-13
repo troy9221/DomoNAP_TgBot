@@ -420,4 +420,3 @@ class Database:
         except Exception as e:
             logger.error(f"Ошибка сохранения рассылки от администратора {admin_id}: {e}")
             return False
-            return False
