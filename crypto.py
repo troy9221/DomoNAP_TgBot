@@ -30,7 +30,12 @@ def _derive_key(raw_key: str) -> bytes:
 
 def _load_key() -> bytes:
     """Загрузить ключ шифрования из переменной окружения ENCRYPTION_KEY."""
-    raw_key = os.getenv("ENCRYPTION_KEY", "").strip()
+    # Импортируем config, чтобы гарантированно загрузить .env до чтения ключа.
+    try:
+        from config import config
+        raw_key = (config.ENCRYPTION_KEY or "").strip()
+    except Exception:
+        raw_key = os.getenv("ENCRYPTION_KEY", "").strip()
     if not raw_key:
         # Для локальной разработки генерируем случайный ключ.
         # Внимание: при перезапуске бота с новым ключом старые токены

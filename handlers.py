@@ -681,6 +681,7 @@ class BotHandlers:
             reply_markup=keyboard,
             parse_mode="Markdown"
         )
+        await callback_query.answer()
         self.db.log_action(user_id, "address_selected", f"Выбран адрес: {target_address}")
 
     async def camera_door_handler(self, callback_query: CallbackQuery):
@@ -728,7 +729,8 @@ class BotHandlers:
                 await callback_query.message.answer(f"🚪 {door_name} открыта!")
             self.db.log_action(user_id, "open_door", f"Открыта дверь: {door_name}")
             return
-        elif video_preview or http_video_url:
+        await callback_query.answer()
+        if video_preview or http_video_url:
             photo_url = video_preview
             stream_url = http_video_url
             if not stream_url:
@@ -876,6 +878,8 @@ class BotHandlers:
         else:
             addresses = {}
             for key in keys:
+                if DomonapAPI.is_pass_key(key):
+                    continue
                 address = key.get('addressString', 'Адрес не указан')
                 if address not in addresses:
                     addresses[address] = []
@@ -889,6 +893,7 @@ class BotHandlers:
             buttons.append([InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_main")])
             keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
             await callback_query.message.answer("🏠 Выберите адрес:", reply_markup=keyboard)
+        await callback_query.answer()
         self.db.log_action(user_id, "show_addresses", f"Показано адресов: {len(addresses) if 'addresses' in locals() else 0}")
 
     async def show_settings(self, message: Message):
@@ -1052,13 +1057,42 @@ class BotHandlers:
     async def open_key_handler(self, callback: CallbackQuery):
         key_id = callback.data.replace("open_key_", "")
         user_id = callback.from_user.id
+        api = await self._get_api(user_id)
+        if not api:
+            await callback.answer("❌ Вы не авторизованы")
+            return
         try:
-            await callback.answer(f"Открываем по ключу {key_id}...")
+            keys_data = await self._get_cached_keys(api, user_id, 'all')
+            found_key = None
+            key_name = "Ключ"
+            if isinstance(keys_data, dict) and 'error' not in keys_data:
+                for key in keys_data.get('results', []):
+                    if str(key.get('id')) == str(key_id):
+                        found_key = key
+                        key_name = key.get('name', 'Ключ')
+                        break
+            if not found_key:
+                await callback.answer("❌ Ключ не найден")
+                return
+            found_key_id = found_key.get('id')
+            door_id = found_key.get('doorId')
+            result = await api.open_relay_by_key_id(found_key_id)
+            if isinstance(result, dict) and 'error' in result and door_id:
+                logger.warning(
+                    f"OpenRelayByKeyId failed for {key_name} (key_id={found_key_id}), trying doorId={door_id}"
+                )
+                result = await api.open_relay_by_door_id(door_id)
+            if isinstance(result, dict) and 'error' in result:
+                logger.error(
+                    f"Failed to open key {key_name}: key_id={found_key_id}, doorId={door_id}, error={result}"
+                )
+                await callback.answer("❌ Ошибка открытия")
+                return
+            await callback.answer(f"🔑 {key_name} открыт!")
+            self.db.log_action(user_id, "open_key", f"Открыто по ключу: {key_name}")
         except Exception as e:
-            if "query is too old" not in str(e):
-                logger.error(f"Callback answer error: {e}")
-        await callback.message.answer("🔑 Открыто по ключу!")
-        self.db.log_action(user_id, "open_key", f"Открыто по ключу: {key_id}")
+            logger.error(f"Error opening key (key_id={key_id}): {e}")
+            await callback.answer("❌ Ошибка открытия")
 
     async def back_to_main_handler(self, callback: CallbackQuery):
         await callback.message.answer("Главное меню:", reply_markup=get_main_keyboard())
@@ -1425,6 +1459,7 @@ class BotHandlers:
                 await callback_query.message.answer(f"🚪 {door_name} открыта!")
             self.db.log_action(user_id, "favorite_open_door", f"Открыта калитка (избранное): {door_name}")
             return
+        await callback_query.answer()
         stream_url = http_video_url or video_preview
         camera_buttons = []
         if stream_url:
@@ -1723,9 +1758,8 @@ class BotHandlers:
         
         if users_count > 0:
             stats_text += "📋 *Последние пользователи:*\n"
-            for user in users[:5]:  # Показываем последних 5 пользователей
-                user_id, phone = user
-                stats_text += f"• ID: `{user_id}`, Телефон: {phone or 'не указан'}\n"
+            for target_id, phone in users[:5]:
+                stats_text += f"• ID: `{target_id}`, Телефон: {phone or 'не указан'}\n"
             if users_count > 5:
                 stats_text += f"\n... и еще {users_count - 5} пользователей"
         

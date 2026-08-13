@@ -83,11 +83,8 @@ class DomonapAPI:
         self.access_token = access_token
         self.refresh_token = refresh_token
         self.refresh_expiration_date = refresh_expiration_date
-        # Не храним Authorization в default headers — передаём per-request (как в оригинале)
+        # Не храним Authorization в default headers — передаём per-request
         self.headers.pop("Authorization", None)
-        if self._session and not self._session.closed:
-            self._session._default_headers.clear()
-            self._session._default_headers.update(self.headers)
 
     @staticmethod
     def _phone_number(country_code: str, phone_number: str) -> Dict[str, int]:
@@ -161,35 +158,55 @@ class DomonapAPI:
         session = await self._ensure_session()
         url = f"{self.base_url}{path}"
 
-        async def _do() -> aiohttp.ClientResponse:
+        def _headers() -> Dict[str, str]:
             headers = dict(self.headers)
             if payload is not None:
                 headers["Content-Type"] = DEFAULT_JSON_CONTENT_TYPE
             if send_auth and self.access_token:
                 headers["Authorization"] = f"Bearer {self.access_token}"
-            if payload is None:
-                return await session.post(url, headers=headers, ssl=False)
-            return await session.post(url, json=payload, headers=headers, ssl=False)
+            return headers
 
-        resp = await _do()
-        if resp.status == 401 and retry_on_401 and self.refresh_token:
-            logger.warning("401 Unauthorized, refreshing token and retrying %s", path)
-            await self.update_token()
-            resp = await _do()
+        async def _parse(resp: aiohttp.ClientResponse) -> Union[Dict[str, Any], str]:
+            if 200 <= resp.status < 300:
+                if expect == "json":
+                    try:
+                        return await resp.json(content_type=None)
+                    except Exception as e:
+                        body_text = await resp.text()
+                        logger.error(
+                            "Invalid JSON from POST %s: %s body=%s",
+                            path, e, body_text[:500],
+                        )
+                        return {
+                            "error": "Invalid JSON response",
+                            "status": resp.status,
+                            "body": body_text[:2000],
+                        }
+                return await resp.text()
 
-        if 200 <= resp.status < 300:
-            if expect == "json":
-                return await resp.json()
-            return await resp.text()
+            body_text = ""
+            try:
+                body_text = await resp.text()
+            except Exception:
+                pass
+            err = {"error": f"HTTP {resp.status}", "status": resp.status, "body": body_text[:2000]}
+            logger.error("Request failed: POST %s payload=%s -> %s", path, payload, err)
+            return err
 
-        body_text = ""
-        try:
-            body_text = await resp.text()
-        except Exception:
-            pass
-        err = {"error": f"HTTP {resp.status}", "status": resp.status, "body": body_text[:2000]}
-        logger.error("Request failed: POST %s payload=%s -> %s", path, payload, err)
-        return err
+        request_kwargs: Dict[str, Any] = {"headers": _headers(), "ssl": False}
+        if payload is not None:
+            request_kwargs["json"] = payload
+
+        async with session.post(url, **request_kwargs) as resp:
+            if resp.status == 401 and retry_on_401 and self.refresh_token:
+                logger.warning("401 Unauthorized, refreshing token and retrying %s", path)
+            else:
+                return await _parse(resp)
+
+        await self.update_token()
+        request_kwargs["headers"] = _headers()
+        async with session.post(url, **request_kwargs) as resp:
+            return await _parse(resp)
 
     async def update_device_token(self, device_token: str) -> bool:
         logger.debug("UpdateDeviceToken start")
@@ -290,16 +307,20 @@ class DomonapAPI:
 
     async def get_username(self):
         user = await self.get_user()
-        if user:
+        if isinstance(user, dict) and "error" not in user:
             return user.get("userProfile", {}).get("username")
+        return None
 
     async def get_paged_keys(self, per_page: int = 100, current_page: int = 1, keys_type="Main"):
         """Получить ключи по типу. keys_type может быть строкой ('Main') или числом (0, 1, 2...)"""
         payload = {"perPage": per_page, "currentPage": current_page, "keysType": keys_type}
         return await self._post("/client-api/Key/GetPagedKeysByKeysType", payload, need_auth=True, expect="json")
 
-    async def _fetch_keys_by_type(self, keys_type, per_page: int = 100) -> list:
-        """Получить все ключи указанного типа с пагинацией. Возвращает список ключей или пустой список."""
+    async def _fetch_keys_by_type(self, keys_type, per_page: int = 100):
+        """Получить все ключи указанного типа с пагинацией.
+
+        Возвращает список ключей либо dict с ключом 'error' при сбое API.
+        """
         all_keys = []
         current_page = 1
         type_label = str(keys_type)
@@ -307,11 +328,14 @@ class DomonapAPI:
         while True:
             keys_data = await self.get_paged_keys(per_page=per_page, current_page=current_page, keys_type=keys_type)
 
-            if isinstance(keys_data, dict) and 'error' in keys_data:
-                logger.debug(f"Тип ключей '{type_label}' не поддерживается: {keys_data.get('error')}")
-                return []
+            if not isinstance(keys_data, dict):
+                return {"error": "Unexpected keys response", "ok": False, "body": str(keys_data)}
 
-            keys = keys_data.get('results', [])
+            if 'error' in keys_data:
+                logger.debug(f"Тип ключей '{type_label}' не поддерживается: {keys_data.get('error')}")
+                return keys_data
+
+            keys = keys_data.get('results') or []
             if keys:
                 logger.debug(f"Найдено {len(keys)} ключей типа '{type_label}' на странице {current_page}")
                 all_keys.extend(keys)
@@ -359,16 +383,23 @@ class DomonapAPI:
         all_keys = []
         per_page = 100
 
+        def _is_error(result) -> bool:
+            return isinstance(result, dict) and 'error' in result
+
         # Оптимизация: запрашиваем только нужные типы в зависимости от фильтра
         if keys_filter == 'doors':
             # Только двери — достаточно типа 1 (Resident, включает все двери)
             logger.debug("Получаем ключи: только двери (тип 1)")
             keys = await self._fetch_keys_by_type(1, per_page)
+            if _is_error(keys):
+                return keys
             all_keys.extend(keys)
         elif keys_filter == 'passes':
             # Только пропуска — тип 3
             logger.debug("Получаем ключи: только пропуска (тип 3)")
             keys = await self._fetch_keys_by_type(3, per_page)
+            if _is_error(keys):
+                return keys
             all_keys.extend(keys)
         else:
             # Всё — тип 2 (двери) + тип 3 (пропуска) параллельно
@@ -377,8 +408,12 @@ class DomonapAPI:
                 self._fetch_keys_by_type(2, per_page),
                 self._fetch_keys_by_type(3, per_page),
             )
-            all_keys.extend(keys_2)
-            all_keys.extend(keys_3)
+            if _is_error(keys_2) and _is_error(keys_3):
+                return keys_2
+            if not _is_error(keys_2):
+                all_keys.extend(keys_2)
+            if not _is_error(keys_3):
+                all_keys.extend(keys_3)
 
         # Удаляем дубликаты по id
         unique_keys = {}
@@ -482,7 +517,7 @@ class DomonapAPI:
             need_auth=True,
             expect="json",
         )
-        if isinstance(res, dict) and "error" in res and "status" in res:
+        if not isinstance(res, dict) or "error" in res:
             logger.debug("negotiate failed: %s", res)
             return None
         token = res.get("connectionToken")
